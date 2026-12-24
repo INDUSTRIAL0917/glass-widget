@@ -1,0 +1,6 @@
+Glass Widget includes:
+- Pretendard (SIL Open Font License 1.1): Pretendard-OFL.txt
+- AMDFamily17.bin from PawnIO.Modules release 0.2.11, unmodified (LGPL 2.1): PawnIO.Modules-LGPL-2.1.txt
+  Source: https://github.com/namazso/PawnIO.Modules
+- Go and golang.org/x/image, x/sys, x/text (BSD 3-Clause): Go-BSD.txt
+The PawnIO driver itself is not included. It is available from https://pawnio.eu/
