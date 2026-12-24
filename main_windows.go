@@ -34,8 +34,10 @@ const (
 )
 
 type Settings struct {
-	Scale   float64 `json:"scale"`   // 1 fits the screen
-	Monitor int     `json:"monitor"` // -1 picks the portrait screen, else the main one
+	Scale   float64               `json:"scale"`            // 1 fits the screen
+	Monitor int                   `json:"monitor"`          // -1 picks the portrait screen, else the main one
+	Cards   map[string][2]float64 `json:"cards,omitempty"`  // where the boxes were moved to
+	Anchor  *Anchor               `json:"anchor,omitempty"` // where on the screen the group stays; a zero one is free
 }
 
 type App struct {
@@ -60,10 +62,16 @@ type App struct {
 	animT      time.Time
 	dirty      bool
 	minute     string
-	cursors    [3]uintptr
+	cursors    [4]uintptr
 	keepGoal   bool
 	high       uint16
 	inMenu     bool
+	held       int  // the box being dragged, or -1
+	group      bool // Shift moves every box
+	grab       XY   // the pointer, from the held box's corner
+	origin     [nCards]XY
+	under      []byte // the picture without the held box
+	last       Rect
 	desk       Desktop
 	wallKick   chan wallJob
 	fresh      *wallDone
@@ -161,7 +169,8 @@ func (a *App) wallLoop() {
 func (a *App) load() {
 	a.dir = filepath.Join(os.Getenv("APPDATA"), appName)
 	os.MkdirAll(a.dir, 0o755)
-	a.set = Settings{1, -1}
+	a.set = Settings{Scale: 1, Monitor: -1}
+	a.held = -1
 	if b, err := os.ReadFile(filepath.Join(a.dir, "settings.json")); err == nil {
 		json.Unmarshal(b, &a.set)
 	}
@@ -236,15 +245,11 @@ func (a *App) layout() {
 	fw, fh := float64(m.Full.R-m.Full.L), float64(m.Full.B-m.Full.T)
 	ww, wh := float64(m.Work.R-m.Work.L), float64(m.Work.B-m.Work.T)
 	S := math.Min(fw/1200, fh/1920) * a.set.Scale
-	S = math.Min(S, math.Min(ww/1200, wh/1310)) // always keep the shortest memo on screen
+	S = math.Min(S, math.Min(ww/1200, wh/1290)) // always keep the shortest memo on screen
 	v.S = S
-	v.MaxMemo = math.Max(memoMin, wh/S-40-1010)
-	W, H := int(math.Ceil(1200*S)), int(math.Min(wh, math.Ceil((1010+v.MaxMemo+shadowR)*S)))
-	W = min(W, int(ww))
+	W, H := int(ww), int(wh) // boxes may go anywhere, so the window spans the screen; clear parts let clicks through
 	a.x0, a.y0 = m.Work.L, m.Work.T
-	if fh > fw {
-		a.x0 += int32((ww - float64(W)) / 2)
-	}
+	a.letGo()
 	if W != v.W || H != v.H || a.dc == 0 {
 		if a.dc != 0 {
 			call(pDeleteDC, a.dc)
@@ -263,7 +268,19 @@ func (a *App) layout() {
 		v.Out = &Buf{W, H, unsafe.Slice((*byte)(bits), W*H*4)}
 		v.Base = newBuf(W, H)
 	}
-	v.MemoH = v.Memo.Height(v.MaxMemo)
+	v.MemoH = memoMin
+	v.Place(a.set.Cards)
+	switch {
+	case a.set.Anchor != nil:
+		v.Anchor = *a.set.Anchor
+	case a.set.Cards != nil: // arranged by an earlier version, which had no anchors
+		v.Anchor = Anchor{}
+	default:
+		v.Anchor = v.Fit(Anchor{rowTop, colLeft})
+	}
+	v.Align()
+	v.MemoH = v.Memo.Height(v.MemoLimit())
+	v.Align()
 	a.target = v.MemoH
 	v.Memo.Reveal(v.MemoH)
 	a.mon, a.mons = m, all
@@ -274,11 +291,8 @@ func (a *App) layout() {
 	a.wallKey, a.ref = k, thumb(b)
 	v.Glass = NewGlass(b, int(a.x0-m.Full.L), int(a.y0-m.Full.T), W, H, S, v.cards())
 	v.Recompose(0, 1e5)
-	copy(v.Out.Pix, v.Base.Pix)
 	v.Now = time.Now()
-	v.DrawTop()
-	v.DrawMemo()
-	a.push(0, H)
+	a.whole()
 	call(pShowWindow, a.hwnd, 4)
 	debug.FreeOSMemory()
 }
@@ -294,14 +308,30 @@ func (a *App) push(y0, y1 int) {
 	call(pUpdateLayered, a.hwnd, ptr(u))
 }
 
+// whole redraws and shows everything.
+func (a *App) whole() {
+	if a.dc == 0 || a.held >= 0 {
+		return
+	}
+	a.v.DrawAll(-1)
+	if a.v.Edit {
+		a.v.DrawEditBar()
+	}
+	a.push(0, a.v.H)
+}
+
 func (a *App) top() {
-	if a.dc != 0 {
+	if a.v.Edit {
+		a.whole()
+	} else if a.dc != 0 {
 		a.push(a.v.DrawTop())
 	}
 }
 
 func (a *App) memo() {
-	if a.dc != 0 {
+	if a.v.Edit {
+		a.whole()
+	} else if a.dc != 0 {
 		a.push(a.v.DrawMemo())
 	}
 }
@@ -317,8 +347,13 @@ func (a *App) edited(text bool) {
 	if v.Focus {
 		call(pSetTimer, a.hwnd, tBlink, 530, 0)
 	}
-	h := v.Memo.Height(v.MaxMemo)
+	h := v.Memo.Height(v.MemoLimit())
 	v.Memo.Reveal(h)
+	if h != a.target && v.Anchor.Row == rowBottom {
+		a.settle() // every box moves, so do it in one step rather than redraw them all for each frame
+		a.placeIME()
+		return
+	}
 	if h != a.target {
 		a.from, a.target, a.animT = v.MemoH, h, time.Now()
 		call(pSetTimer, a.hwnd, tAnim, 15, 0)
@@ -337,11 +372,132 @@ func (a *App) anim() {
 		v.MemoH = a.target
 		call(pKillTimer, a.hwnd, tAnim)
 	}
-	hi := 1010 + math.Max(old, v.MemoH) + shadowR + 2
-	v.Recompose(990, hi)
-	y0, _ := v.restore(990, hi)
+	lo := v.memoRect().Y
+	hi := lo + math.Max(old, v.MemoH) + shadowR + 2
+	v.Recompose(lo, hi)
+	y0, y1 := v.Gaps(lo, hi, cMemo)
 	v.DrawMemo()
-	a.push(y0, min(v.H, int(math.Ceil(hi*v.S))))
+	a.push(y0, y1)
+}
+
+// settle fits the memo to its place, then redraws glass and content after boxes have moved.
+func (a *App) settle() {
+	v := &a.v
+	call(pKillTimer, a.hwnd, tAnim)
+	v.MemoH = v.Memo.Height(v.MemoLimit())
+	v.Align()
+	a.target = v.MemoH
+	v.Memo.Reveal(v.MemoH)
+	v.Glass.Relight(v.cards(), v.S)
+	v.Recompose(0, 1e5)
+	a.whole()
+}
+
+func (a *App) edit(on bool) {
+	if a.dc == 0 || a.v.Edit == on {
+		return
+	}
+	a.letGo()
+	if on {
+		call(pSetFocus, 0)
+	}
+	a.v.Edit = on
+	if on { // so that Esc works
+		call(pSetForeground, a.hwnd)
+		call(pSetFocus, a.hwnd)
+	} else {
+		call(pSetFocus, 0)
+	}
+	a.settle()
+}
+
+// letGo drops the held box where it was picked up.
+func (a *App) letGo() {
+	if a.held >= 0 {
+		a.v.Pos = a.origin
+		a.held, a.under = -1, nil
+		call(pReleaseCapture)
+	}
+}
+
+func (a *App) editDown(x, y float64, shift bool) {
+	v := &a.v
+	_, reset, done := v.editBar()
+	switch {
+	case done.Has(x, y):
+		a.edit(false)
+		return
+	case reset.Has(x, y):
+		v.MemoH = memoMin
+		v.Home()
+		v.Anchor = v.Fit(Anchor{rowTop, colLeft})
+		a.set.Cards, a.set.Anchor = nil, nil
+		a.saveSettings()
+		a.settle()
+		return
+	}
+	for i, r := range v.cards() {
+		if r.Has(x, y) {
+			v.DrawAll(i)
+			a.under = append(a.under[:0], v.Out.Pix...)
+			a.origin, a.grab, a.group = v.Pos, XY{x - r.X, y - r.Y}, shift
+			a.last = r
+			a.held = i
+			call(pSetCapture, a.hwnd)
+			a.editMove(x, y)
+			return
+		}
+	}
+}
+
+func (a *App) editMove(x, y float64) {
+	v := &a.v
+	p := XY{x - a.grab.X, y - a.grab.Y}
+	if a.group {
+		old := v.Pos
+		v.Pos = a.origin
+		v.ShiftAll(p.X-a.origin[a.held].X, p.Y-a.origin[a.held].Y)
+		if v.Pos != old || len(a.under) > 0 {
+			a.under = a.under[:0]
+			v.Recompose(0, 1e5)
+			v.DrawAll(-1)
+			a.push(0, v.H)
+		}
+		return
+	}
+	v.Pos[a.held] = v.Snap(a.held, p)
+	r := v.rect(a.held)
+	lo := max(0, int((math.Min(r.Y, a.last.Y)-shadowR)*v.S)-1)
+	hi := min(v.H, int((math.Max(r.Y+r.H, a.last.Y+a.last.H)+shadowR)*v.S)+2)
+	copy(v.Out.Pix[lo*v.W*4:hi*v.W*4], a.under[lo*v.W*4:hi*v.W*4])
+	v.Glass.Over(v.Out, r, v.S)
+	v.content(a.held)
+	a.last = r
+	a.push(lo, hi)
+}
+
+func (a *App) editUp() {
+	v := &a.v
+	i := a.held
+	a.held, a.under = -1, nil
+	call(pReleaseCapture)
+	if !a.group {
+		v.Drop(i, a.origin[i])
+	}
+	if now := v.Pos; now != a.origin {
+		v.Pos = a.origin
+		was := v.bounds()
+		v.Pos = now
+		b := v.bounds()
+		if math.Abs(b.X-was.X)+math.Abs(b.Y-was.Y)+math.Abs(b.W-was.W)+math.Abs(b.H-was.H) > 4 {
+			v.Anchor = Anchor{} // the group itself moved, so it stays exactly where it was put
+		}
+		k := v.Anchor
+		a.set.Cards, a.set.Anchor = v.Positions(), &k
+		a.saveSettings()
+	}
+	a.settle()
+	debug.FreeOSMemory()
 }
 
 func (a *App) clock(force bool) {
@@ -417,6 +573,13 @@ func (a *App) menu() {
 	for i, k := range []float64{1, .9, .8, .7} {
 		add(sz, uintptr(10+i), itoa(int(k*100+.5))+"%", math.Abs(a.set.Scale-k) < .01)
 	}
+	add(h, 6, "Arrange boxes", a.v.Edit)
+	spots := a.v.Spots()
+	at := call(pCreatePopupMenu)
+	for i, s := range spots {
+		add(at, uintptr(30+i), s.Name, a.v.Anchor == s.At)
+	}
+	call(pAppendMenu, h, 0x10, at, ptr(u16("Position")))
 	call(pAppendMenu, h, 0x10, sz, ptr(u16("Size")))
 	if len(monitors()) > 1 {
 		add(h, 2, "Move to next screen", false)
@@ -464,9 +627,21 @@ func (a *App) menu() {
 		a.desk.good, a.desk.settled = "", false
 		a.desk.mu.Unlock()
 		a.layout()
+	case 6:
+		a.edit(!a.v.Edit)
 	case 9:
 		a.quitting = true
 		call(pDestroyWindow, a.hwnd)
+	case 30, 31, 32, 33, 34, 35, 36:
+		if int(id)-30 < len(spots) {
+			k := spots[id-30].At
+			a.v.Anchor, a.set.Anchor = k, &k
+			a.settle()
+			if a.set.Cards != nil {
+				a.set.Cards = a.v.Positions()
+			}
+			a.saveSettings()
+		}
 	case 10, 11, 12, 13:
 		a.set.Scale = []float64{1, .9, .8, .7}[id-10]
 		a.saveSettings()
@@ -504,7 +679,9 @@ func (a *App) cursorAt() (float64, float64) {
 	return float64(p.X-a.x0) / a.v.S, float64(p.Y-a.y0) / a.v.S
 }
 
-func (a *App) memoHit(x, y float64) int { return a.v.Memo.Hit(x-72, y-1010-memoTop) }
+func (a *App) memoHit(x, y float64) int {
+	return a.v.Memo.Hit(x-a.v.memoRect().X-inset, y-a.v.memoRect().Y-memoTop)
+}
 
 func (a *App) finishIME() {
 	if len(a.v.Memo.Comp) > 0 {
@@ -530,7 +707,8 @@ func (a *App) placeIME() {
 	}
 	x, y := a.v.Memo.CaretXY()
 	S := a.v.S
-	p := POINT{int32((72 + x) * S), int32((1010 + memoTop + y) * S)}
+	r := a.v.memoRect()
+	p := POINT{int32((r.X + inset + x) * S), int32((r.Y + memoTop + y) * S)}
 	call(pImmSetComposition, c, ptr(&COMPOSITIONFORM{Style: 2, Pos: p}))
 	call(pImmSetCandidate, c, ptr(&CANDIDATEFORM{Style: 0x80, Pos: p, Area: RECT{p.X, p.Y, p.X + 2, p.Y + int32(memoLine*S)}}))
 	call(pImmReleaseContext, a.hwnd, c)
@@ -624,7 +802,7 @@ func (a *App) keydown(vk uintptr) {
 }
 
 func (a *App) hover(x, y float64) {
-	if h := pauseBtn.Has(x, y); h != a.v.Hover {
+	if h := a.v.pauseRect().Has(x, y); h != a.v.Hover {
 		a.v.Hover = h
 		a.top()
 	}
@@ -634,6 +812,58 @@ func wndProc(h uintptr, msg uint32, w, l uintptr) uintptr {
 	a := &app
 	v := &a.v
 	m := &v.Memo
+	if v.Edit {
+		switch msg {
+		case 0x21: // WM_MOUSEACTIVATE: keep the keyboard, for Esc
+			return 1
+		case 0x20: // WM_SETCURSOR
+			if lo(l) == 1 {
+				x, y := a.cursorAt()
+				_, p, q := v.editBar()
+				i := 0
+				if p.Has(x, y) || q.Has(x, y) {
+					i = 1
+				} else {
+					for _, r := range v.cards() {
+						if r.Has(x, y) {
+							i = 3
+						}
+					}
+				}
+				call(pSetCursor, a.cursors[i])
+				return 1
+			}
+		case 0x201, 0x203:
+			x, y := a.pt(l)
+			a.editDown(x, y, w&4 != 0)
+			return 0
+		case 0x200:
+			if a.held >= 0 {
+				x, y := a.pt(l)
+				a.editMove(x, y)
+			}
+			return 0
+		case 0x202:
+			if a.held >= 0 {
+				a.editUp()
+			}
+			return 0
+		case 0x215: // capture lost before the button came up
+			if a.held >= 0 {
+				a.v.Pos = a.origin
+				a.held, a.under = -1, nil
+				a.settle()
+			}
+			return 0
+		case 0x100:
+			if w == 0x1B || w == 0x0D {
+				a.edit(false)
+			}
+			return 0
+		case 0x07, 0x08, 0x102, 0x10D, 0x10E, 0x10F, 0x20A, 0x2A3:
+			return 0
+		}
+	}
 	switch msg {
 	case 0x46: // WM_WINDOWPOSCHANGING: stay behind every other window
 		p := *(**WINDOWPOS)(unsafe.Pointer(&l))
@@ -649,7 +879,7 @@ func wndProc(h uintptr, msg uint32, w, l uintptr) uintptr {
 		if lo(l) == 1 {
 			x, y := a.cursorAt()
 			i := 0
-			if pauseBtn.Has(x, y) {
+			if v.pauseRect().Has(x, y) {
 				i = 1
 			} else if v.memoRect().Has(x, y) {
 				i = 2
@@ -659,7 +889,7 @@ func wndProc(h uintptr, msg uint32, w, l uintptr) uintptr {
 		}
 	case 0x201, 0x203: // button down, double click
 		x, y := a.pt(l)
-		if pauseBtn.Has(x, y) {
+		if v.pauseRect().Has(x, y) {
 			a.togglePause()
 			return 0
 		}
@@ -836,13 +1066,10 @@ func wndProc(h uintptr, msg uint32, w, l uintptr) uintptr {
 		f := a.fresh
 		a.fresh = nil
 		a.mu.Unlock()
-		if f != nil && f.w == v.W && f.h == v.H && f.s == v.S && a.dc != 0 {
+		if f != nil && a.held < 0 && f.w == v.W && f.h == v.H && f.s == v.S && a.dc != 0 {
 			v.Glass, a.wallKey, a.ref = f.g, f.key, f.ref
 			v.Recompose(0, 1e5)
-			copy(v.Out.Pix, v.Base.Pix)
-			v.DrawTop()
-			v.DrawMemo()
-			a.push(0, v.H)
+			a.whole()
 			debug.FreeOSMemory()
 		}
 		return 0
@@ -922,7 +1149,7 @@ func main() {
 	windows.GetModuleHandleEx(0, nil, &hm)
 	inst := uintptr(hm)
 	a.icon = call(pLoadImage, inst, 1, 1, 0, 0, 0x40)
-	for i, id := range []uintptr{32512, 32649, 32513} {
+	for i, id := range []uintptr{32512, 32649, 32513, 32646} {
 		a.cursors[i] = call(pLoadCursor, 0, id)
 	}
 	wc := &WNDCLASSEX{Style: 8, WndProc: syscall.NewCallback(wndProc), Instance: inst, Icon: a.icon, Cursor: a.cursors[0], ClassName: u16(appName)}

@@ -120,10 +120,17 @@ func NewGlass(wall *Buf, ox, oy, w, h int, sc float64, cards []Rect) *Glass {
 	g.soft = crop(blur(wall.Pix, wall.W, wall.H, 11*sc))
 	g.mid = crop(blur(wall.Pix, wall.W, wall.H, 5.5*sc))
 	g.edge = crop(blur(wall.Pix, wall.W, wall.H, 2.2*sc))
+	g.Relight(cards, sc)
+	return g
+}
+
+// Relight picks dark or light glass from what is behind the cards.
+func (g *Glass) Relight(cards []Rect, sc float64) {
+	w, h := g.W, g.H
 	sum, n := 0.0, 0.0
 	for _, c := range cards {
-		for y := int(c.Y * sc); y < int((c.Y+c.H)*sc) && y < h; y += 4 {
-			for x := int(c.X * sc); x < int((c.X+c.W)*sc) && x < w; x += 4 {
+		for y := max(int(c.Y*sc), 0); y < int((c.Y+c.H)*sc) && y < h; y += 4 {
+			for x := max(int(c.X*sc), 0); x < int((c.X+c.W)*sc) && x < w; x += 4 {
 				p := g.soft[(y*w+x)*4:]
 				sum += .114*float64(p[0]) + .587*float64(p[1]) + .299*float64(p[2])
 				n++
@@ -131,7 +138,6 @@ func NewGlass(wall *Buf, ox, oy, w, h int, sc float64, cards []Rect) *Glass {
 		}
 	}
 	g.Light = n > 0 && sum/n > 172
-	return g
 }
 
 func (g *Glass) sample(p []byte, x, y float64, o *[3]float64) {
@@ -166,8 +172,17 @@ func sdRound(px, py, w, h, r float64) (d, nx, ny float64) {
 
 func smooth(u float64) float64 { u = math.Max(0, math.Min(1, u)); return u * u * (3 - 2*u) }
 
-// Compose draws shadows and glass cards into rows y0..y1 of dst (device pixels).
+// Compose draws shadows and glass cards into rows y0..y1 of dst (device pixels), replacing what is there.
 func (g *Glass) Compose(dst *Buf, cards []Rect, sc float64, y0, y1 int) {
+	g.compose(dst, cards, sc, y0, y1, false)
+}
+
+// Over lays one card on top of a finished picture.
+func (g *Glass) Over(dst *Buf, c Rect, sc float64) {
+	g.compose(dst, []Rect{c}, sc, int((c.Y-shadowR)*sc), int((c.Y+c.H+shadowR)*sc)+1, true)
+}
+
+func (g *Glass) compose(dst *Buf, cards []Rect, sc float64, y0, y1 int, over bool) {
 	y0, y1 = max(y0, 0), min(y1, dst.H)
 	if y1 <= y0 {
 		return
@@ -180,7 +195,9 @@ func (g *Glass) Compose(dst *Buf, cards []Rect, sc float64, y0, y1 int) {
 		var s, m, e [3]float64
 		for y := y0 + a; y < y0+b; y++ {
 			row := dst.Pix[y*dst.W*4 : (y+1)*dst.W*4]
-			clear(row)
+			if !over {
+				clear(row)
+			}
 			dy := (float64(y) + .5) / sc
 			for _, c := range cards {
 				if dy < c.Y-shadowR || dy > c.Y+c.H+shadowR {
@@ -196,7 +213,9 @@ func (g *Glass) Compose(dst *Buf, cards []Rect, sc float64, y0, y1 int) {
 					}
 					d2, _, _ := sdRound(px, dy-2-cy, c.W, c.H, cardR)
 					al := 1 - (1-sh1*.5*math.Erfc(d1/25.5))*(1-sh2*.5*math.Erfc(d2/4.3))
-					if v := uint8(al*255 + .5); v > row[x*4+3] {
+					if over {
+						blend(dst, (y*dst.W+x)*4, shc, int(al*255+.5))
+					} else if v := uint8(al*255 + .5); v > row[x*4+3] {
 						p := row[x*4 : x*4+4]
 						p[0], p[1], p[2], p[3] = uint8(float64(shc.B)*al), uint8(float64(shc.G)*al), uint8(float64(shc.R)*al), v
 					}

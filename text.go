@@ -119,6 +119,35 @@ func advance(fc *Face, r rune, size float64) float64 {
 	return a * size
 }
 
+type inkKey struct {
+	w int
+	r rune
+}
+
+var inkCache = map[inkKey][2]float64{}
+
+// bearings gives the empty space before the first letter's ink and after the last letter's.
+func bearings(w int, s string, size float64) (l, r float64) {
+	rs := []rune(s)
+	if len(rs) == 0 {
+		return
+	}
+	get := func(c rune) [2]float64 {
+		k := inkKey{w, c}
+		v, ok := inkCache[k]
+		if !ok {
+			f, g := glyph(face(w), c)
+			b, adv, err := f.f.GlyphBounds(&sbuf, g, fixed.I(int(f.upm)), font.HintingNone)
+			if err == nil {
+				v = [2]float64{float64(b.Min.X) / 64 / f.upm, float64(adv-b.Max.X) / 64 / f.upm}
+			}
+			inkCache[k] = v
+		}
+		return v
+	}
+	return get(rs[0])[0] * size, get(rs[len(rs)-1])[1] * size
+}
+
 func measure(w int, s string, size, ls float64) float64 {
 	t := 0.0
 	for _, r := range s {
@@ -259,6 +288,21 @@ func addRound(x, y, w, h, r float64) {
 	ras.ClosePath()
 }
 
+// addRoundBack traces the same shape the other way round, to cut a hole.
+func addRoundBack(x, y, w, h, r float64) {
+	k := r * (1 - kappa)
+	f := func(a float64) float32 { return float32(a) }
+	ras.MoveTo(f(x+r), f(y))
+	ras.CubeTo(f(x+k), f(y), f(x), f(y+k), f(x), f(y+r))
+	ras.LineTo(f(x), f(y+h-r))
+	ras.CubeTo(f(x), f(y+h-k), f(x+k), f(y+h), f(x+r), f(y+h))
+	ras.LineTo(f(x+w-r), f(y+h))
+	ras.CubeTo(f(x+w-k), f(y+h), f(x+w), f(y+h-k), f(x+w), f(y+h-r))
+	ras.LineTo(f(x+w), f(y+r))
+	ras.CubeTo(f(x+w), f(y+k), f(x+w-k), f(y), f(x+w-r), f(y))
+	ras.ClosePath()
+}
+
 type digitShape struct {
 	Adv float64        `json:"adv"`
 	C   [][][2]float32 `json:"c"`
@@ -272,11 +316,20 @@ func drawClock(dst *Buf, s string, x, y, sc float64, c RGB) {
 		b, _ := assets.ReadFile("assets/digits.json")
 		json.Unmarshal(b, &digits)
 	}
-	x0, y0 := int(x)-2, int(y)
+	x0, y0 := int(x)-4, int(y)
 	bw, bh := int(720*sc), int(222*sc)
 	ras.Reset(bw, bh)
 	ox, oy := x-float64(x0), y-float64(y0)
-	cx := 2.0
+	cx := 0.0
+	if s != "" { // start on the first numeral's ink
+		lo := float32(9)
+		for _, ct := range digits[s[:1]].C {
+			for _, p := range ct {
+				lo = min(lo, p[0])
+			}
+		}
+		cx = -float64(lo) * 236
+	}
 	for _, r := range s {
 		if r == ':' {
 			for _, cy := range []float64{76, 154} {

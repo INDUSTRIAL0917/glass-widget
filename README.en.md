@@ -14,14 +14,44 @@ A glass-like widget that sits on your Windows desktop. Your wallpaper shows thro
 - CPU, GPU, VRAM, RAM and drive usage
 - CPU and GPU temperature, power and model name
 - A memo that grows as you type and saves itself
+- Movable boxes: right-click > **Arrange boxes**, then drag
+- Screen position: seven places on a landscape screen, three on a portrait one
 - Pause: stops the readings but keeps the last values on screen
 - Text turns dark on bright wallpapers
+
+![Landscape screen](docs/landscape.png)
+
+### Position
+
+Right-click > **Position**. A landscape screen has seven places, a portrait screen has three.
+
+![Seven places on a landscape screen](docs/positions-landscape.png)
+
+![Three places on a portrait screen](docs/positions-portrait.png)
+
+### Moving boxes
+
+Right-click > **Arrange boxes**, then drag. Hold Shift to move them all.
+
+![Moving boxes](docs/arrange.png)
+
+### Memo
+
+It grows as you write, and scrolls once there is no more room.
+
+![Growing memo](docs/memo.png)
+
+### Drives
+
+The card adapts to the number of drives, up to four.
+
+![One to four drives](docs/drives.png)
 
 ## Getting started
 
 1. Download the zip from [Releases](../../releases/latest) and extract it.
 2. Run `GlassWidget.exe`. The app isn't signed, so Windows may show "Windows protected your PC". Choose **More info > Run anyway**.
-3. Right-click a card or the tray icon for size, screen, start with Windows, and quit.
+3. Right-click a card or the tray icon for box layout, position, size, screen, start with Windows, and quit.
 
 ### CPU temperature and power
 
@@ -54,6 +84,7 @@ go build -trimpath -ldflags "-s -w -H windowsgui" -o GlassWidget.exe .
 | `main_windows.go` | Window, memo input, tray menu, pause |
 | `glass.go` | Glass effect: blur, refraction, rim light, shadows |
 | `view.go` | Card layout and drawing |
+| `arrange.go` | Moving, snapping and swapping boxes |
 | `text.go` | Text and clock numerals |
 | `memo.go` | Memo editor |
 | `sensors_windows.go` | CPU, GPU, RAM and drive readings, start with Windows |

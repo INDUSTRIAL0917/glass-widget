@@ -14,14 +14,44 @@
 - CPU, GPU, VRAM, RAM, 드라이브 사용량
 - CPU와 GPU의 온도와 전력, 모델명
 - 쓰는 만큼 늘어나는 메모장 (자동 저장)
+- 박스 배치 바꾸기: 우클릭 > **Arrange boxes** 후 끌어서 이동
+- 화면 위치 고르기: 가로 모니터 7곳, 세로 모니터 3곳
 - 일시중지: 읽기만 멈추고 마지막 값은 남습니다
 - 밝은 배경에서는 글자가 어두운색으로 바뀝니다
+
+![가로 모니터](docs/landscape.png)
+
+### 화면 위치
+
+우클릭 > **Position**에서 고릅니다. 가로 모니터는 7곳, 세로 모니터는 3곳입니다.
+
+![가로 모니터의 7가지 위치](docs/positions-landscape.png)
+
+![세로 모니터의 3가지 위치](docs/positions-portrait.png)
+
+### 박스 옮기기
+
+우클릭 > **Arrange boxes** 후 박스를 끕니다. Shift를 누르고 끌면 전체가 움직입니다.
+
+![박스 옮기기](docs/arrange.png)
+
+### 메모
+
+쓰는 만큼 늘어나고, 더 늘어날 자리가 없으면 스크롤됩니다.
+
+![늘어나는 메모](docs/memo.png)
+
+### 드라이브
+
+드라이브 개수에 맞춰 모양이 바뀝니다. 네 개까지 나옵니다.
+
+![드라이브 1개부터 4개까지](docs/drives.png)
 
 ## 시작하기
 
 1. [Releases](../../releases/latest)에서 zip을 받아 압축을 풉니다.
 2. `GlassWidget.exe`를 실행합니다. 서명이 없어서 "Windows의 PC 보호" 창이 나오면 **추가 정보 > 실행**을 누릅니다.
-3. 카드나 트레이 아이콘을 우클릭하면 크기, 모니터 이동, 자동 시작, 종료 메뉴가 나옵니다.
+3. 카드나 트레이 아이콘을 우클릭하면 박스 배치, 위치, 크기, 모니터 이동, 자동 시작, 종료 메뉴가 나옵니다.
 
 ### CPU 온도와 전력
 
@@ -54,6 +84,7 @@ go build -trimpath -ldflags "-s -w -H windowsgui" -o GlassWidget.exe .
 | `main_windows.go` | 창, 메모 입력, 트레이 메뉴, 일시중지 |
 | `glass.go` | 유리 효과 (흐림, 굴절, 테두리 빛, 그림자) |
 | `view.go` | 카드 배치와 그리기 |
+| `arrange.go` | 박스 옮기기, 자석 정렬, 자리 바꾸기 |
 | `text.go` | 글자와 시계 숫자 |
 | `memo.go` | 메모 편집기 |
 | `sensors_windows.go` | CPU, GPU, RAM, 드라이브 읽기, 자동 시작 |

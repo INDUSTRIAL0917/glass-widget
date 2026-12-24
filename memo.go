@@ -7,10 +7,10 @@ import (
 
 const (
 	memoSize = 26.0
-	memoLine = 42.0
+	memoLine = 40.0
 	memoLS   = -.52
 	memoW    = 1056.0
-	memoTop  = 72.0 // text top, from the card's top
+	memoTop  = 74.75 // text top, from the card's top
 	memoMin  = 260.0
 )
 
@@ -99,10 +99,10 @@ func (m *Memo) rowOf(p int) int {
 
 // Height is the card height this text wants.
 func (m *Memo) Height(maxH float64) float64 {
-	return math.Min(maxH, math.Max(memoMin, 92+memoLine*float64(len(m.rows))))
+	return math.Min(maxH, math.Max(memoMin, 100+memoLine*float64(len(m.rows))))
 }
 
-func (m *Memo) view(cardH float64) float64 { return cardH - memoTop - 20 }
+func (m *Memo) view(cardH float64) float64 { return cardH - 100 }
 
 func (m *Memo) maxScroll(cardH float64) float64 {
 	return math.Max(0, memoLine*float64(len(m.rows))-m.view(cardH))
