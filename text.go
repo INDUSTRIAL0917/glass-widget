@@ -13,7 +13,7 @@ import (
 	"golang.org/x/image/vector"
 )
 
-//go:embed assets/*.ttf assets/digits.json assets/AMDFamily17.bin
+//go:embed assets/*.ttf assets/digits.json assets/*.html assets/AMDFamily17.bin
 var assets embed.FS
 
 // Buf is premultiplied BGRA, top-down: the layout Windows layered windows take.
@@ -259,8 +259,6 @@ func blend(dst *Buf, i int, c RGB, a int) {
 	p[3] = uint8((255*a + int(p[3])*n + 127) / 255)
 }
 
-const kappa = .5522847
-
 func roundRect(dst *Buf, x, y, w, h, r float64, c RGB, alpha float64, clip *Clip) {
 	if w <= 0 || h <= 0 {
 		return
@@ -271,36 +269,6 @@ func roundRect(dst *Buf, x, y, w, h, r float64, c RGB, alpha float64, clip *Clip
 	ras.Reset(bw, bh)
 	addRound(x-float64(x0), y-float64(y0), w, h, r)
 	flush(dst, x0, y0, bw, bh, c, func(int) float64 { return alpha }, clip)
-}
-
-func addRound(x, y, w, h, r float64) {
-	k := r * (1 - kappa)
-	f := func(a float64) float32 { return float32(a) }
-	ras.MoveTo(f(x+r), f(y))
-	ras.LineTo(f(x+w-r), f(y))
-	ras.CubeTo(f(x+w-k), f(y), f(x+w), f(y+k), f(x+w), f(y+r))
-	ras.LineTo(f(x+w), f(y+h-r))
-	ras.CubeTo(f(x+w), f(y+h-k), f(x+w-k), f(y+h), f(x+w-r), f(y+h))
-	ras.LineTo(f(x+r), f(y+h))
-	ras.CubeTo(f(x+k), f(y+h), f(x), f(y+h-k), f(x), f(y+h-r))
-	ras.LineTo(f(x), f(y+r))
-	ras.CubeTo(f(x), f(y+k), f(x+k), f(y), f(x+r), f(y))
-	ras.ClosePath()
-}
-
-// addRoundBack traces the same shape the other way round, to cut a hole.
-func addRoundBack(x, y, w, h, r float64) {
-	k := r * (1 - kappa)
-	f := func(a float64) float32 { return float32(a) }
-	ras.MoveTo(f(x+r), f(y))
-	ras.CubeTo(f(x+k), f(y), f(x), f(y+k), f(x), f(y+r))
-	ras.LineTo(f(x), f(y+h-r))
-	ras.CubeTo(f(x), f(y+h-k), f(x+k), f(y+h), f(x+r), f(y+h))
-	ras.LineTo(f(x+w-r), f(y+h))
-	ras.CubeTo(f(x+w-k), f(y+h), f(x+w), f(y+h-k), f(x+w), f(y+h-r))
-	ras.LineTo(f(x+w), f(y+r))
-	ras.CubeTo(f(x+w), f(y+k), f(x+w-k), f(y), f(x+w-r), f(y))
-	ras.ClosePath()
 }
 
 type digitShape struct {

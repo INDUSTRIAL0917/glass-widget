@@ -9,6 +9,7 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode/utf16"
@@ -29,6 +30,10 @@ const (
 	wmTray    = 0x8002
 	wmRebuild = 0x8003
 	wmWall    = 0x8004
+	wmHDR     = 0x8005
+	wmApps    = 0x8006
+	wmSky     = 0x8008
+	wmHello   = 0x8009
 
 	readEvery = 2000 // ms between readings
 )
@@ -38,6 +43,12 @@ type Settings struct {
 	Monitor int                   `json:"monitor"`          // -1 picks the portrait screen, else the main one
 	Cards   map[string][2]float64 `json:"cards,omitempty"`  // where the boxes were moved to
 	Anchor  *Anchor               `json:"anchor,omitempty"` // where on the screen the group stays; a zero one is free
+	Style   string                `json:"style,omitempty"`  // "glass" for plain numbers and bars, else dots
+	Tiny    bool                  `json:"tiny,omitempty"`   // small text in dots too
+	NoSky   bool                  `json:"no_weather,omitempty"`
+	Place   *[2]float64           `json:"place,omitempty"` // latitude and longitude for the weather
+	Hidden  []string              `json:"hidden,omitempty"`
+	Apps    [2]string             `json:"apps"` // what the app buttons open; empty is the default
 }
 
 type App struct {
@@ -78,6 +89,18 @@ type App struct {
 	ref        *Buf // small copy of the wallpaper in use
 	mon        Monitor
 	mons       []Monitor
+	inst       uintptr
+	tip        uintptr
+	hdrKick    chan struct{}
+	hdrFlip    atomic.Bool
+	hdr        hdrState
+	appKick    chan [2]string
+	found      [2]foundApp
+	apps       [2]foundApp
+	skyKick    chan struct{}
+	skyAt      atomic.Pointer[[2]float64] // nil while the weather is off
+	skyNew     Sky
+	first      bool // never run before
 	late       bool // ignore a result that finishIME already kept
 }
 
@@ -169,10 +192,13 @@ func (a *App) wallLoop() {
 func (a *App) load() {
 	a.dir = filepath.Join(os.Getenv("APPDATA"), appName)
 	os.MkdirAll(a.dir, 0o755)
-	a.set = Settings{Scale: 1, Monitor: -1}
+	a.set = Settings{Scale: 1, Monitor: -1, Style: "black", Tiny: true} // what a new user sees
 	a.held = -1
 	if b, err := os.ReadFile(filepath.Join(a.dir, "settings.json")); err == nil {
+		a.set.Style, a.set.Tiny = "", false // what a file from before there were designs means
 		json.Unmarshal(b, &a.set)
+	} else {
+		a.first = os.IsNotExist(err)
 	}
 	if a.set.Scale < .5 || a.set.Scale > 1.5 {
 		a.set.Scale = 1
@@ -185,7 +211,52 @@ func (a *App) load() {
 			a.v.Saved = st.ModTime()
 		}
 	}
+	a.v.SetDesign(a.set.Style)
+	a.v.Tiny, a.v.NoSky = a.set.Tiny, a.set.NoSky
+	for _, n := range a.set.Hidden {
+		for i := range cardName {
+			if cardName[i] == n {
+				a.v.Hidden[i] = true
+			}
+		}
+	}
+	if a.v.Hidden == allHidden {
+		a.v.Hidden = [nCards]bool{}
+	}
 	a.v.Memo.Layout()
+}
+
+var allHidden = func() (h [nCards]bool) {
+	for i := range h {
+		h[i] = true
+	}
+	return
+}()
+
+// setHidden hides box i or shows it again. One box always stays.
+func (a *App) setHidden(i int, hide bool) {
+	v := &a.v
+	was := v.Hidden
+	v.Hidden[i] = hide
+	if v.Hidden == allHidden || v.Hidden == was || a.dc == 0 {
+		v.Hidden = was
+		return
+	}
+	a.letGo()
+	if i == cMemo && v.Focus {
+		v.Hidden = was
+		call(pSetFocus, 0) // saves what was written
+		v.Hidden[i] = hide
+	}
+	a.set.Hidden = nil
+	for k, h := range v.Hidden {
+		if h {
+			a.set.Hidden = append(a.set.Hidden, cardName[k])
+		}
+	}
+	a.saveSettings()
+	v.Place(a.set.Cards)
+	a.settle()
 }
 
 func writeSafe(p string, b []byte) error {
@@ -245,7 +316,7 @@ func (a *App) layout() {
 	fw, fh := float64(m.Full.R-m.Full.L), float64(m.Full.B-m.Full.T)
 	ww, wh := float64(m.Work.R-m.Work.L), float64(m.Work.B-m.Work.T)
 	S := math.Min(fw/1200, fh/1920) * a.set.Scale
-	S = math.Min(S, math.Min(ww/1200, wh/1290)) // always keep the shortest memo on screen
+	S = math.Min(S, math.Min(ww/1200, wh/1490)) // always keep the shortest memo on screen
 	v.S = S
 	W, H := int(ww), int(wh) // boxes may go anywhere, so the window spans the screen; clear parts let clicks through
 	a.x0, a.y0 = m.Work.L, m.Work.T
@@ -284,7 +355,11 @@ func (a *App) layout() {
 	a.target = v.MemoH
 	v.Memo.Reveal(v.MemoH)
 	a.mon, a.mons = m, all
-	b, k := a.desk.Read(m, all, a.hwnd, under(v.cards(), int(a.x0-m.Full.L), int(a.y0-m.Full.T), S), true, "")
+	var b *Buf
+	k := ""
+	if !surface.solid {
+		b, k = a.desk.Read(m, all, a.hwnd, under(v.cards(), int(a.x0-m.Full.L), int(a.y0-m.Full.T), S), true, "")
+	}
 	if b == nil {
 		b = newBuf(int(fw), int(fh))
 	}
@@ -294,6 +369,7 @@ func (a *App) layout() {
 	v.Now = time.Now()
 	a.whole()
 	call(pShowWindow, a.hwnd, 4)
+	a.newTips()
 	debug.FreeOSMemory()
 }
 
@@ -326,6 +402,15 @@ func (a *App) top() {
 	} else if a.dc != 0 {
 		a.push(a.v.DrawTop())
 	}
+}
+
+func (a *App) keys() {
+	if a.v.Edit {
+		a.whole()
+	} else if a.dc != 0 {
+		a.push(a.v.DrawKeys())
+	}
+	a.newTips()
 }
 
 func (a *App) memo() {
@@ -364,6 +449,10 @@ func (a *App) edited(text bool) {
 
 func (a *App) anim() {
 	v := &a.v
+	if v.Hidden[cMemo] {
+		call(pKillTimer, a.hwnd, tAnim)
+		return
+	}
 	t := math.Min(1, time.Since(a.animT).Seconds()/.22)
 	e := 1 - math.Pow(1-t, 3)
 	old := v.MemoH
@@ -391,6 +480,7 @@ func (a *App) settle() {
 	v.Glass.Relight(v.cards(), v.S)
 	v.Recompose(0, 1e5)
 	a.whole()
+	a.newTips()
 }
 
 func (a *App) edit(on bool) {
@@ -428,8 +518,7 @@ func (a *App) editDown(x, y float64, shift bool) {
 		a.edit(false)
 		return
 	case reset.Has(x, y):
-		v.MemoH = memoMin
-		v.Home()
+		v.Place(nil)
 		v.Anchor = v.Fit(Anchor{rowTop, colLeft})
 		a.set.Cards, a.set.Anchor = nil, nil
 		a.saveSettings()
@@ -540,12 +629,83 @@ func (a *App) sensorLoop() {
 	}
 }
 
+// skyLoop asks for the weather now and then. It looks at the clock every minute, so that a PC that
+// has been asleep gets fresh weather soon after it wakes.
+func (a *App) skyLoop() {
+	var next time.Time
+	var last [2]float64
+	t := time.NewTicker(time.Minute)
+	for {
+		at := a.skyAt.Load()
+		if at != nil && *at != last {
+			next, last = time.Time{}, *at
+		}
+		if n := time.Now().Round(0); at != nil && !n.Before(next) {
+			s, err := fetchSky(*at)
+			if err != nil {
+				next = n.Add(skyRetry)
+			} else if a.skyAt.Load() == at { // else another place was chosen meanwhile
+				next = n.Add(skyEvery)
+				a.mu.Lock()
+				a.skyNew = s
+				a.mu.Unlock()
+				call(pPostMessage, a.hwnd, wmSky, 0, 0)
+			}
+		}
+		select {
+		case <-a.skyKick:
+		case <-t.C:
+		}
+	}
+}
+
+// setSky shows the weather of a place, or none if at is nil.
+func (a *App) setSky(at *[2]float64) {
+	a.set.NoSky = at == nil
+	a.v.NoSky = a.set.NoSky
+	if at != nil {
+		if old := a.skyAt.Load(); old == nil || *old != *at {
+			a.v.Sky = Sky{} // of the place before
+		}
+		p := *at
+		a.set.Place, at = &p, &p
+	}
+	a.skyAt.Store(at)
+	a.saveSettings()
+	a.top()
+	select {
+	case a.skyKick <- struct{}{}:
+	default:
+	}
+}
+
+// guide opens the instructions in the browser.
+func (a *App) guide() {
+	name := tr("guide-en.html", "guide-ko.html")
+	b, _ := assets.ReadFile("assets/" + name)
+	p := filepath.Join(a.dir, name)
+	if writeSafe(p, b) != nil {
+		return
+	}
+	call(pAllowForeg, 0xFFFFFFFF)
+	// Through Explorer, so that the browser doesn't inherit the widget's administrator rights.
+	windows.ShellExecute(0, nil, u16(filepath.Join(os.Getenv("SystemRoot"), "explorer.exe")), u16(`"`+p+`"`), nil, 1)
+}
+
+// hello greets a new user, once.
+func (a *App) hello() {
+	if a.message(tr("The widget is on your desktop.\n\nRight-click any box, or the icon by the clock, for every setting: design, position, size, weather and more.\n\nOpen the guide now?",
+		"위젯이 바탕화면에 나왔어요.\n\n박스나 시계 옆 트레이 아이콘을 우클릭하면 디자인, 위치, 크기, 날씨 같은 설정이 모두 나와요.\n\n지금 사용법을 볼까요?"), 0x44) == 6 {
+		a.guide()
+	}
+}
+
 func (a *App) tray(op uintptr) {
 	n := &NOTIFYICONDATA{Hwnd: a.hwnd, ID: 1, Flags: 1 | 2 | 4, CB: wmTray, Icon: a.icon}
 	n.Size = uint32(unsafe.Sizeof(*n))
 	tip := "Glass Widget"
 	if a.v.Paused {
-		tip += " (paused)"
+		tip += tr(" (paused)", " (일시중지)")
 	}
 	copy(n.Tip[:], utf16.Encode([]rune(tip)))
 	call(pNotifyIcon, op, ptr(n))
@@ -555,43 +715,8 @@ func (a *App) message(s string, flags uintptr) uintptr {
 	return call(pMessageBox, 0, ptr(u16(s)), ptr(u16("Glass Widget")), flags|0x10000)
 }
 
-func (a *App) menu() {
-	h := call(pCreatePopupMenu)
-	sz := call(pCreatePopupMenu)
-	add := func(m uintptr, id uintptr, s string, on bool) {
-		f := uintptr(0)
-		if on {
-			f = 8
-		}
-		call(pAppendMenu, m, f, id, ptr(u16(s)))
-	}
-	if a.v.Paused {
-		add(h, 1, "Resume readings", false)
-	} else {
-		add(h, 1, "Pause readings", false)
-	}
-	for i, k := range []float64{1, .9, .8, .7} {
-		add(sz, uintptr(10+i), itoa(int(k*100+.5))+"%", math.Abs(a.set.Scale-k) < .01)
-	}
-	add(h, 6, "Arrange boxes", a.v.Edit)
-	spots := a.v.Spots()
-	at := call(pCreatePopupMenu)
-	for i, s := range spots {
-		add(at, uintptr(30+i), s.Name, a.v.Anchor == s.At)
-	}
-	call(pAppendMenu, h, 0x10, at, ptr(u16("Position")))
-	call(pAppendMenu, h, 0x10, sz, ptr(u16("Size")))
-	if len(monitors()) > 1 {
-		add(h, 2, "Move to next screen", false)
-	}
-	auto := autostartOn()
-	add(h, 3, "Start with Windows", auto)
-	add(h, 5, "Refresh glass", false)
-	if a.v.Stats.CPUTemp < 0 {
-		add(h, 4, "Turn on CPU temperature and power…", false)
-	}
-	call(pAppendMenu, h, 0x800, 0, 0)
-	add(h, 9, "Quit", false)
+// popup shows a menu at the pointer, destroys it, and returns the choice.
+func (a *App) popup(h uintptr) uintptr {
 	var p POINT
 	call(pGetCursorPos, ptr(&p))
 	a.inMenu = true
@@ -603,7 +728,114 @@ func (a *App) menu() {
 	}
 	call(pPostMessage, a.hwnd, 0, 0, 0)
 	call(pDestroyMenu, h)
-	switch id {
+	return id
+}
+
+// menu is for box on, or for the tray icon if it is -1.
+func (a *App) menu(on int) {
+	h := call(pCreatePopupMenu)
+	sz := call(pCreatePopupMenu)
+	add := func(m uintptr, id uintptr, s string, on bool) {
+		f := uintptr(0)
+		if on {
+			f = 8
+		}
+		call(pAppendMenu, m, f, id, ptr(u16(s)))
+	}
+	line := func(m uintptr) { call(pAppendMenu, m, 0x800, 0, 0) }
+	list := func(sub uintptr, s string) { call(pAppendMenu, h, 0x10, sub, ptr(u16(s))) }
+
+	add(h, 7, tr("How to use", "사용법 보기"), false)
+	line(h)
+
+	look := call(pCreatePopupMenu)
+	for i, d := range designs {
+		add(look, uintptr(70+i), tr(d.en, d.ko), a.v.Design == d.key)
+	}
+	line(look)
+	f := uintptr(0)
+	if !a.v.Dots {
+		f = 1
+	} else if a.v.Tiny {
+		f = 8
+	}
+	call(pAppendMenu, look, f, 75, ptr(u16(tr("Small text in dots too", "작은 글씨도 도트"))))
+	list(look, tr("Design", "디자인"))
+	spots := a.v.Spots()
+	at := call(pCreatePopupMenu)
+	for i, s := range spots {
+		add(at, uintptr(30+i), s.Name, a.v.Anchor == s.At)
+	}
+	list(at, tr("Position", "위치"))
+	for i, k := range []float64{1, .9, .8, .7} {
+		add(sz, uintptr(10+i), itoa(int(k*100+.5))+"%", math.Abs(a.set.Scale-k) < .01)
+	}
+	list(sz, tr("Size", "크기"))
+	if len(monitors()) > 1 {
+		add(h, 2, tr("Move to next screen", "다음 모니터로 옮기기"), false)
+	}
+	line(h)
+
+	left := 0
+	for _, x := range a.v.Hidden {
+		if !x {
+			left++
+		}
+	}
+	show := call(pCreatePopupMenu)
+	for i, x := range a.v.Hidden {
+		f := uintptr(8)
+		if x {
+			f = 0
+		} else if left == 1 {
+			f |= 1 // the last one can't go
+		}
+		call(pAppendMenu, show, f, uintptr(50+i), ptr(u16(cardTitle(i))))
+	}
+	list(show, tr("Show boxes", "박스 표시"))
+	if on >= 0 && left > 1 {
+		add(h, uintptr(50+on), tr("Hide “"+cardTitle(on)+"”", "‘"+cardTitle(on)+"’ 박스 숨기기"), false)
+	}
+	add(h, 6, tr("Arrange boxes", "박스 배치 바꾸기"), a.v.Edit)
+	line(h)
+
+	sky := call(pCreatePopupMenu)
+	now := skyPlace(a.set.Place)
+	add(sky, 8, tr("Off", "표시 안 함"), a.v.NoSky || now == nil)
+	line(sky)
+	known := now == nil
+	far := call(pCreatePopupMenu)
+	for i, p := range places {
+		m := sky
+		if i >= inKorea == korean { // the other places are one step further
+			m = far
+		}
+		here := now != nil && *now == p.at
+		known = known || here
+		add(m, uintptr(200+i), tr(p.en, p.ko), here && !a.v.NoSky)
+	}
+	if !known {
+		add(sky, 9, tr("Place from settings.json", "직접 넣은 위치"), !a.v.NoSky)
+	}
+	line(sky)
+	call(pAppendMenu, sky, 0x10, far, ptr(u16(tr("Korea", "해외"))))
+	list(sky, tr("Weather", "날씨"))
+	if a.v.Paused {
+		add(h, 1, tr("Resume readings", "측정 다시 시작"), false)
+	} else {
+		add(h, 1, tr("Pause readings", "측정 일시중지"), false)
+	}
+	if a.v.Stats.CPUTemp < 0 {
+		add(h, 4, tr("Turn on CPU temperature and power…", "CPU 온도와 전력 켜기…"), false)
+	}
+	if !surface.solid {
+		add(h, 5, tr("Refresh glass", "유리 효과 새로고침"), false)
+	}
+	auto := autostartOn()
+	add(h, 3, tr("Start with Windows", "Windows 시작 시 자동 실행"), auto)
+	line(h)
+	add(h, 99, tr("Quit", "종료"), false)
+	switch id := a.popup(h); id {
 	case 1:
 		a.togglePause()
 	case 2:
@@ -618,7 +850,7 @@ func (a *App) menu() {
 		a.layout()
 	case 3:
 		if err := setAutostart(!auto); err != nil {
-			a.message("Windows didn't allow that change. Right-click GlassWidget.exe, choose “Run as administrator”, and try again.", 0x30)
+			a.message(tr("Windows didn't allow that change. Right-click GlassWidget.exe, choose “Run as administrator”, and try again.", "Windows가 변경을 허용하지 않았어요. GlassWidget.exe를 우클릭해서 ‘관리자 권한으로 실행’을 누른 뒤 다시 해보세요."), 0x30)
 		}
 	case 4:
 		a.enableCPU()
@@ -629,15 +861,42 @@ func (a *App) menu() {
 		a.layout()
 	case 6:
 		a.edit(!a.v.Edit)
+	case 70, 71, 72, 73, 74:
+		if a.dc == 0 {
+			break
+		}
+		a.set.Style = designs[id-70].key
+		was := surface.solid
+		a.v.SetDesign(a.set.Style)
+		a.saveSettings()
+		if was && !surface.solid {
+			a.layout() // the wallpaper wasn't read for black boxes
+		} else {
+			a.settle()
+		}
+	case 75:
+		a.set.Tiny = !a.set.Tiny
+		a.v.Tiny = a.set.Tiny
+		a.saveSettings()
+		a.whole()
+	case 7:
+		a.guide()
+	case 8:
+		a.setSky(nil)
 	case 9:
+		a.setSky(a.set.Place)
+	case 99:
 		a.quitting = true
 		call(pDestroyWindow, a.hwnd)
+	case 50, 51, 52, 53, 54, 55, 56, 57:
+		i := int(id) - 50
+		a.setHidden(i, !a.v.Hidden[i])
 	case 30, 31, 32, 33, 34, 35, 36:
 		if int(id)-30 < len(spots) {
 			k := spots[id-30].At
 			a.v.Anchor, a.set.Anchor = k, &k
 			a.settle()
-			if a.set.Cards != nil {
+			if a.set.Cards != nil && a.v.Hidden == [nCards]bool{} {
 				a.set.Cards = a.v.Positions()
 			}
 			a.saveSettings()
@@ -646,17 +905,21 @@ func (a *App) menu() {
 		a.set.Scale = []float64{1, .9, .8, .7}[id-10]
 		a.saveSettings()
 		a.layout()
+	default:
+		if i := int(id) - 200; i >= 0 && i < len(places) {
+			a.setSky(&places[i].at)
+		}
 	}
 }
 
 func (a *App) enableCPU() {
 	switch {
 	case !pawnInstalled():
-		if a.message("Windows doesn't share CPU temperature or power by itself. A small signed driver called PawnIO is needed.\n\nOpen its website (pawnio.eu)? After installing it, choose this menu item again.", 0x41) == 1 {
+		if a.message(tr("Windows doesn't share CPU temperature or power by itself. A small signed driver called PawnIO is needed.\n\nOpen its website (pawnio.eu)? After installing it, choose this menu item again.", "Windows는 CPU 온도와 전력을 알려주지 않아서 PawnIO라는 작은 서명된 드라이버가 필요해요.\n\n웹사이트(pawnio.eu)를 열까요? 설치한 뒤 이 메뉴를 다시 눌러주세요."), 0x41) == 1 {
 			windows.ShellExecute(0, u16("open"), u16("https://pawnio.eu/"), nil, nil, 1)
 		}
 	case !elevated():
-		if a.message("Reading the CPU sensor needs administrator rights. Restart the widget as administrator?\n\nThen turn on “Start with Windows”, and it will start this way by itself.", 0x41) == 1 {
+		if a.message(tr("Reading the CPU sensor needs administrator rights. Restart the widget as administrator?\n\nThen turn on “Start with Windows”, and it will start this way by itself.", "CPU 센서를 읽으려면 관리자 권한이 필요해요. 위젯을 관리자 권한으로 다시 시작할까요?\n\n그다음 ‘Windows 시작 시 자동 실행’을 켜면 다음부터는 알아서 이렇게 시작해요."), 0x41) == 1 {
 			exe, _ := os.Executable()
 			a.saveMemo()
 			if windows.ShellExecute(0, u16("runas"), u16(exe), u16("-wait"), nil, 1) == nil {
@@ -665,7 +928,7 @@ func (a *App) enableCPU() {
 			}
 		}
 	default:
-		a.message("The driver is installed, but this CPU's sensor didn't answer. If you installed PawnIO just now, wait half a minute or restart Windows. Only AMD Ryzen CPUs are supported.", 0x40)
+		a.message(tr("The driver is installed, but this CPU's sensor didn't answer. If you installed PawnIO just now, wait half a minute or restart Windows. Only AMD Ryzen CPUs are supported.", "드라이버는 설치되어 있는데 CPU 센서가 응답하지 않아요. PawnIO를 방금 설치했다면 30초쯤 기다리거나 Windows를 다시 시작해 보세요. AMD Ryzen CPU만 지원해요."), 0x40)
 	}
 }
 
@@ -802,9 +1065,36 @@ func (a *App) keydown(vk uintptr) {
 }
 
 func (a *App) hover(x, y float64) {
-	if h := a.v.pauseRect().Has(x, y); h != a.v.Hover {
-		a.v.Hover = h
-		a.top()
+	if k := a.v.keyAt(x, y); k != a.v.KeyHover {
+		a.v.KeyHover = k
+		a.keys()
+	}
+}
+
+// press does what button i, counted from 1, is for.
+func (a *App) press(i int) {
+	switch i {
+	case onCard + cCPU, onCard + cGPU, onCard + cRAM:
+		windows.ShellExecute(0, nil, u16("taskmgr.exe"), nil, nil, 1)
+		return
+	case onCard + cDrive:
+		call(pAllowForeg, 0xFFFFFFFF)
+		if p, err := windows.KnownFolderPath(windows.FOLDERID_Documents, 0); err == nil { // wherever it was moved to
+			windows.ShellExecute(0, nil, u16(filepath.Join(os.Getenv("SystemRoot"), "explorer.exe")), u16(`"`+p+`"`), nil, 1)
+		}
+		return
+	}
+	switch i - 1 {
+	case kHDR:
+		if a.v.HDR == hdrNone {
+			a.message(tr("Windows reports no screen with HDR. If yours has it, check that it is turned on in the screen's own menu.", "HDR을 쓸 수 있는 모니터를 찾지 못했어요. HDR 모니터라면 모니터 자체 메뉴에서 HDR이 켜져 있는지 확인해 주세요."), 0x40)
+			return
+		}
+		a.askHDR(true)
+	case kBlack:
+		a.openBlack()
+	case kApp1, kApp2:
+		a.openApp(i - 1 - kApp1)
 	}
 }
 
@@ -879,7 +1169,7 @@ func wndProc(h uintptr, msg uint32, w, l uintptr) uintptr {
 		if lo(l) == 1 {
 			x, y := a.cursorAt()
 			i := 0
-			if v.pauseRect().Has(x, y) {
+			if v.target(x, y) > 0 {
 				i = 1
 			} else if v.memoRect().Has(x, y) {
 				i = 2
@@ -889,13 +1179,18 @@ func wndProc(h uintptr, msg uint32, w, l uintptr) uintptr {
 		}
 	case 0x201, 0x203: // button down, double click
 		x, y := a.pt(l)
-		if v.pauseRect().Has(x, y) {
-			a.togglePause()
-			return 0
-		}
 		if !v.memoRect().Has(x, y) {
 			if v.Focus {
 				call(pSetFocus, 0)
+			}
+			if k := v.target(x, y); k > 0 && msg == 0x201 { // a double click counts once
+
+				v.KeyDown = k
+				call(pSetCapture, h)
+				if k <= nKeys {
+					v.KeyHover = k
+					a.keys()
+				}
 			}
 			return 0
 		}
@@ -935,12 +1230,34 @@ func wndProc(h uintptr, msg uint32, w, l uintptr) uintptr {
 		if a.drag {
 			a.drag = false
 			call(pReleaseCapture)
+		} else if k := v.KeyDown; k > 0 {
+			call(pReleaseCapture) // clears KeyDown
+			x, y := a.pt(l)
+			a.hover(x, y)
+			if v.target(x, y) == k {
+				a.press(k)
+			}
 		}
 		return 0
 	case 0x215: // capture lost
 		a.drag = false
+		if v.KeyDown > 0 {
+			v.KeyDown = 0
+			a.keys()
+		}
 	case 0x205: // right button up
-		a.menu()
+		x, y := a.pt(l)
+		if k := v.keyAt(x, y) - 1; k == kApp1 || k == kApp2 {
+			a.appMenu(k - kApp1)
+			return 0
+		}
+		for i, r := range v.cards() {
+			if r.Has(x, y) {
+				a.menu(i)
+				return 0
+			}
+		}
+		a.menu(-1)
 		return 0
 	case 0x20A: // wheel
 		x, y := a.cursorAt()
@@ -1026,10 +1343,11 @@ func wndProc(h uintptr, msg uint32, w, l uintptr) uintptr {
 	case 0x113: // timers
 		switch w {
 		case tSensor:
+			a.askHDR(false)
 			if !v.Paused {
 				a.ask()
 			}
-			if a.wallTick++; a.wallTick%3 == 0 && !v.Paused && a.dc != 0 {
+			if a.wallTick++; a.wallTick%3 == 0 && !surface.solid && !v.Paused && len(black) == 0 && a.dc != 0 {
 				j := wallJob{a.mon, a.mons, int(a.x0 - a.mon.Full.L), int(a.y0 - a.mon.Full.T), v.W, v.H, v.S, v.cards(), a.wallKey, a.ref, h}
 				select {
 				case a.wallKick <- j:
@@ -1073,21 +1391,51 @@ func wndProc(h uintptr, msg uint32, w, l uintptr) uintptr {
 			debug.FreeOSMemory()
 		}
 		return 0
+	case wmSky:
+		a.mu.Lock()
+		v.Sky = a.skyNew
+		a.mu.Unlock()
+		a.top()
+		return 0
+	case wmHello:
+		a.hello()
+		return 0
+	case wmHDR:
+		a.mu.Lock()
+		o := a.hdr
+		a.mu.Unlock()
+		if o.state != v.HDR {
+			v.HDR = o.state
+			a.keys()
+		}
+		if o.fail {
+			a.message(tr("Windows didn't switch HDR. Try it once in Settings > System > Display.", "HDR을 바꾸지 못했어요. 설정 > 시스템 > 디스플레이에서 한 번 직접 바꿔보세요."), 0x30)
+		}
+		return 0
+	case wmApps:
+		a.mu.Lock()
+		a.apps = a.found
+		a.mu.Unlock()
+		for i, f := range a.apps {
+			v.Apps[i], v.shrunk[i], v.Name[i] = f.icon, nil, f.name
+		}
+		a.keys()
+		return 0
 	case wmTray:
 		switch lo(l) {
 		case 0x205:
-			a.menu()
-		case 0x203:
-			a.togglePause()
+			a.menu(-1)
 		}
 		return 0
 	case 0x7E, 0x1A, 0x2E0: // display, setting, DPI change
+		a.askHDR(false)
 		call(pSetTimer, h, tLayout, 500, 0)
 	case 0x11, 0x16: // Windows is shutting down
 		a.saveMemo()
 	case 0x02: // destroyed
 		a.saveMemo()
 		a.tray(2)
+		closeBlack()
 		if a.quitting {
 			call(pPostQuitMessage, 0)
 		} else { // Explorer restarted and took its child windows with it
@@ -1113,6 +1461,7 @@ func (a *App) create(inst uintptr) {
 		a.hwnd = call(pCreateWindowEx, ex, ptr(u16(appName)), ptr(u16("Glass Widget")), 0x80000000, 0, 0, 10, 10, 0, 0, inst, 0)
 	}
 	a.layout()
+	a.makeTips()
 	a.tray(0)
 	call(pSetTimer, a.hwnd, tSensor, readEvery, 0)
 	a.clock(true)
@@ -1138,6 +1487,7 @@ func main() {
 		call(pSetDpiAwareness, ^uintptr(3)) // per monitor, v2
 	}
 	call(pCoInitializeEx, 0, 2)
+	korean = call(pUILanguage)&0x3ff == 0x12
 	a := &app
 	a.thread = windows.GetCurrentThreadId()
 	a.kick = make(chan struct{}, 1)
@@ -1145,9 +1495,14 @@ func main() {
 	a.load()
 	a.desk.Dir = a.dir
 	a.wallKick = make(chan wallJob)
+	a.hdrKick = make(chan struct{}, 1)
+	a.skyKick = make(chan struct{}, 1)
+	a.appKick = make(chan [2]string, 1)
+	a.v.HDR = hdrNone
 	var hm windows.Handle
 	windows.GetModuleHandleEx(0, nil, &hm)
 	inst := uintptr(hm)
+	a.inst = inst
 	a.icon = call(pLoadImage, inst, 1, 1, 0, 0, 0x40)
 	for i, id := range []uintptr{32512, 32649, 32513, 32646} {
 		a.cursors[i] = call(pLoadCursor, 0, id)
@@ -1156,10 +1511,23 @@ func main() {
 	wc.Size = uint32(unsafe.Sizeof(*wc))
 	call(pRegisterClassEx, ptr(wc))
 	a.taskbarMsg = uint32(call(pRegisterMessage, ptr(u16("TaskbarCreated"))))
+	registerBlack(inst)
 	a.create(inst)
 	go a.sensorLoop()
+	go a.hdrLoop()
+	go a.iconLoop()
+	a.askHDR(false)
+	a.askApps()
 	go a.wallLoop()
+	if !a.set.NoSky {
+		a.skyAt.Store(skyPlace(a.set.Place))
+	}
+	go a.skyLoop()
 	go refreshInstalled()
+	if a.first {
+		a.saveSettings()
+		call(pPostMessage, a.hwnd, wmHello, 0, 0)
+	}
 	msg := new(MSG)
 	for int32(call(pGetMessage, ptr(msg), 0, 0, 0)) > 0 {
 		if msg.Hwnd == 0 && msg.Message == wmRebuild {

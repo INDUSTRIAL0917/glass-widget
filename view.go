@@ -37,14 +37,53 @@ const (
 const (
 	inset = 32.0
 	beat  = 22.0
-	memoY = 990.0
+	keysY = 990.0
+	memoY = 1190.0
 	colL  = 40 + inset
 	colR  = 610 + inset
 	colW  = 550 - 2*inset
 	edgeR = 1160 - inset
 )
 
-var pauseBtn = Rect{edgeR - 44, 86, 44, 44}
+// design is one way to draw the widget.
+type design struct {
+	key, en, ko string
+	dots        bool
+	radius      float64
+	arc         bool
+	finish
+}
+
+// The designs in the menu. The key is what the settings file holds.
+var designs = []design{
+	{"black", "Dots on black boxes", "검은 박스 + 도트", true, 26, true, finish{0, 0, 0, true}},
+	{"soft", "Dots on dark glass, soft edges", "어두운 유리 + 도트 (테두리 약하게)", true, 26, true, finish{.35, .5, 6, false}},
+	{"flat", "Dots on dark glass, no edges", "어두운 유리 + 도트 (테두리 없음)", true, 26, true, finish{0, .5, 6, false}},
+	{"", "Dots on liquid glass", "리퀴드 글래스 + 도트", true, 44, false, finish{1, 1, 0, false}},
+	{"glass", "Liquid glass", "리퀴드 글래스", false, 44, false, finish{1, 1, 0, false}},
+}
+
+// SetDesign takes a key from designs. An unknown one gives dots on glass.
+func (v *View) SetDesign(key string) {
+	d := designs[3]
+	for _, x := range designs {
+		if x.key == key {
+			d = x
+		}
+	}
+	v.Design, v.Dots, surface = d.key, d.dots, d.finish
+	setCorner(d.radius, d.arc)
+}
+
+// korean is whether Windows runs in Korean. The menus and hints follow it. The boxes stay in English.
+var korean bool
+
+func tr(en, ko string) string {
+	if korean {
+		return ko
+	}
+	return en
+}
 
 type View struct {
 	S      float64 // design units to pixels
@@ -59,22 +98,29 @@ type View struct {
 	Saved  time.Time
 	Stats  Stats
 	Paused bool
-	Hover  bool
-	Now    time.Time
-	Pos    [nCards]XY
-	Anchor Anchor
-	Edit   bool    // boxes can be dragged
-	dx, dy float64 // from home, for the box being drawn
+	Hidden [nCards]bool
+	Design string
+	Dots   bool // large numbers, gauges and symbols are made of dots
+	Tiny   bool // and so is the small text, if Dots
+	Sky    Sky
+	NoSky  bool
+	load   bool // the gauge being drawn turns orange and red near its end
+	HDR    int  // hdrOff, hdrOn or hdrNone
+	Black  bool
+	Apps   [2]*Buf   // icons
+	Name   [2]string // of the apps
+	shrunk [2]*Buf   // the same, at the size drawn
+
+	KeyHover, KeyDown int // a button, counted from 1
+	Now               time.Time
+	Pos               [nCards]XY
+	Anchor            Anchor
+	Edit              bool    // boxes can be dragged
+	card              int     // being drawn
+	dx, dy            float64 // from home, for the box being drawn
 }
 
 func (v *View) memoRect() Rect { return v.rect(cMemo) }
-
-func (v *View) pauseRect() Rect {
-	p := pauseBtn
-	p.X += v.Pos[cClock].X - home[cClock].X
-	p.Y += v.Pos[cClock].Y - home[cClock].Y
-	return p
-}
 
 // box fills a rounded rectangle given in the drawn card's home coordinates.
 func (v *View) box(x, y, w, h, r float64, c RGB, a float64, cl *Clip) {
@@ -91,10 +137,26 @@ func (v *View) ink() (c, rev RGB, dim, track float64) {
 
 // line draws s with its ink starting exactly at x, on the given baseline, and returns where the ink ends.
 func (v *View) line(w int, s string, x, base, size, ls float64, c RGB, a float64) float64 {
+	if v.small(s) {
+		return v.tiny(s, x, base, size, c, a)
+	}
+	return v.plain(w, s, x, base, size, ls, c, a)
+}
+
+// plain is line in the ordinary font whatever the design.
+func (v *View) plain(w int, s string, x, base, size, ls float64, c RGB, a float64) float64 {
 	l, r := bearings(w, s, size)
 	x -= l
 	drawText(v.Out, w, s, size*v.S, (x+v.dx)*v.S, (base+v.dy)*v.S, ls*v.S, c, a, nil)
 	return x + measure(w, s, size, ls) - ls - r
+}
+
+// width is how wide line draws s.
+func (v *View) width(w int, s string, size, ls float64) float64 {
+	if v.small(s) {
+		return tinyWidth(s, size)
+	}
+	return inkWidth(w, s, size, ls)
 }
 
 func inkWidth(w int, s string, size, ls float64) float64 {
@@ -104,7 +166,7 @@ func inkWidth(w int, s string, size, ls float64) float64 {
 
 // lineR ends the ink at right and returns where it starts.
 func (v *View) lineR(w int, s string, right, base, size, ls float64, c RGB, a float64) float64 {
-	x := right - inkWidth(w, s, size, ls)
+	x := right - v.width(w, s, size, ls)
 	v.line(w, s, x, base, size, ls, c, a)
 	return x
 }
@@ -120,6 +182,9 @@ func (v *View) pixels(r Rect) (x0, y0, x1, y1 int) {
 
 // Draw refreshes one box and returns the rows it covers.
 func (v *View) Draw(i int) (int, int) {
+	if v.Hidden[i] {
+		return v.H, 0
+	}
 	x0, y0, x1, y1 := v.pixels(v.rect(i))
 	for y := y0; y < y1; y++ {
 		copy(v.Out.Pix[(y*v.W+x0)*4:(y*v.W+x1)*4], v.Base.Pix[(y*v.W+x0)*4:(y*v.W+x1)*4])
@@ -173,7 +238,11 @@ func (v *View) DrawTop() (int, int) {
 func (v *View) DrawMemo() (int, int) { return v.Draw(cMemo) }
 
 func (v *View) content(i int) {
+	if v.Hidden[i] {
+		return
+	}
 	v.dx, v.dy = v.Pos[i].X-home[i].X, v.Pos[i].Y-home[i].Y
+	v.card = i
 	a := 1.0
 	if v.Paused {
 		a = .55 // frozen values stay visible, but read as old
@@ -192,6 +261,8 @@ func (v *View) content(i int) {
 		v.drawDrives(a)
 	case cRAM:
 		v.drawRAM(a)
+	case cKeys:
+		v.drawKeys()
 	case cMemo:
 		v.drawMemo()
 	}
@@ -215,11 +286,13 @@ func (v *View) ring(r Rect, w float64, c RGB, a float64) {
 }
 
 // The bar shown while boxes are being arranged.
-const editHint = "Drag a box to move it. Hold Shift to move them all."
+func editHint() string {
+	return tr("Drag a box to move it. Hold Shift to move them all.", "박스를 끌어서 옮기세요. Shift를 누르고 끌면 전체가 움직여요.")
+}
 
 func (v *View) editBar() (bar, reset, done Rect) {
 	w, h := v.area()
-	bw := 26 + inkWidth(500, editHint, 19, 0) + 26 + 92 + 10 + 88 + 12
+	bw := 26 + inkWidth(500, editHint(), 19, 0) + 26 + 92 + 10 + 88 + 12
 	bar = Rect{(w - bw) / 2, h - margin - 64, bw, 64}
 	top := Rect{bar.X, margin, bw, 64}
 	low, high := false, false
@@ -238,57 +311,75 @@ func (v *View) DrawEditBar() {
 	b, r, d := v.editBar()
 	w, k := RGB{255, 255, 255}, RGB{22, 24, 29}
 	v.box(b.X, b.Y, b.W, b.H, 32, k, .9, nil)
-	v.line(500, editHint, b.X+26, b.Y+39, 19, 0, w, 1)
+	v.plain(500, editHint(), b.X+26, b.Y+39, 19, 0, w, 1)
 	v.box(r.X, r.Y, r.W, r.H, 20, w, .2, nil)
-	v.line(600, "Reset", r.X+(r.W-inkWidth(600, "Reset", 19, 0))/2, r.Y+27, 19, 0, w, 1)
+	s := tr("Reset", "초기화")
+	v.plain(600, s, r.X+(r.W-inkWidth(600, s, 19, 0))/2, r.Y+27, 19, 0, w, 1)
 	v.box(d.X, d.Y, d.W, d.H, 20, w, 1, nil)
-	v.line(600, "Done", d.X+(d.W-inkWidth(600, "Done", 19, 0))/2, d.Y+27, 19, 0, k, 1)
+	s = tr("Done", "완료")
+	v.plain(600, s, d.X+(d.W-inkWidth(600, s, 19, 0))/2, d.Y+27, 19, 0, k, 1)
 }
 
 func (v *View) drawClock() {
-	c, _, dim, track := v.ink()
+	c, _, dim, _ := v.ink()
+	sky, temp := v.sky()
+	if v.Dots {
+		const base, pitch = 254.0, 26.0
+		v.dots(v.Now.Format("15:04"), colL, base, pitch, 10.6, c, .94)
+		if !v.Hidden[cCalendar] { // which has the date
+			if sky != nil { // level with the middle of the numerals
+				const mid, p = base - 10.6 - 3*pitch, 10.0
+				v.icon(sky, v.dotsR(temp, edgeR, mid+3*p+.42*p, p, c, 1)-30, mid, 7.4, c)
+			}
+			return
+		}
+		// three lines of one size, the first and last level with the numerals' ends
+		if sky != nil {
+			v.icon(sky, v.dotsR(temp, edgeR, 118, 6, c, 1)-24, 97.5, 4.8, c)
+		}
+		d := strings.ToUpper(v.Now.Format("Jan 2"))
+		x := v.dotsR(d[4:], edgeR, 186, 6, c, 1)
+		v.dotsR(d[:3], x-15.6, 186, 6, c, 1)
+		v.dotsR(strings.ToUpper(v.Now.Format("Mon")), edgeR, 254, 6, c, dim)
+		return
+	}
 	drawClock(v.Out, v.Now.Format("15:04"), (colL+v.dx)*v.S, (60+v.dy)*v.S, v.S, c)
+	if sky != nil {
+		v.icon(sky, v.lineR(500, temp, edgeR, 131, 34, -.6, c, 1)-20, 119, 5, c)
+	}
 	v.lineR(600, v.Now.Format("January 2"), edgeR, 212, 52, -1.56, c, 1)
 	v.lineR(500, v.Now.Format("Monday"), edgeR, 254, 28, -.16, c, dim) // on the numerals' baseline
-	S := v.S
-	k := track * .8
-	if v.Hover {
-		k = track * 1.6
-	}
-	p := pauseBtn
-	v.box(p.X, p.Y, p.W, p.H, p.H/2, c, k, nil)
-	cx, cy := p.X+p.W/2, p.Y+p.H/2
-	if v.Paused {
-		ras.Reset(int(24*S)+2, int(24*S)+2)
-		x0, y0 := math.Floor((cx+v.dx-7)*S), math.Floor((cy+v.dy-10)*S)
-		ax, ay := (cx+v.dx-5.5)*S-x0, (cy+v.dy-8.5)*S-y0
-		ras.MoveTo(float32(ax), float32(ay))
-		ras.LineTo(float32(ax+15*S), float32(ay+8.5*S))
-		ras.LineTo(float32(ax), float32(ay+17*S))
-		ras.ClosePath()
-		flush(v.Out, int(x0), int(y0), int(24*S)+2, int(24*S)+2, c, func(int) float64 { return 1 }, nil)
-		v.lineR(550, "Paused", p.X-14, cy+7, 20, 0, c, 1)
-	} else {
-		v.box(cx-7, cy-8, 5, 16, 1.8, c, 1, nil)
-		v.box(cx+2, cy-8, 5, 16, 1.8, c, 1, nil)
-	}
 }
 
 func (v *View) drawCalendar() {
 	c, rev, dim, _ := v.ink()
 	n := v.Now
-	v.line(650, n.Format("January"), colL, 374, 30, -.6, c, 1)
-	v.lineR(500, n.Format("2006"), colL+colW, 374, 20, -.16, c, dim)
+	head, faint := 416.0, dim
+	if v.Tiny && v.Dots {
+		// one line, larger than the weekdays, in the form the clock's date has. Its top is level with
+		// the first line of the box beside it.
+		const base = 385.0
+		e := v.wholeDots(strings.ToUpper(n.Format("Jan")), colL, base, 5, c, 1)
+		v.wholeDots(n.Format("2006"), e+16, base, 5, c, .7)
+		head, faint = 424, .6 // the weekdays step back behind the dates
+	} else {
+		v.line(650, n.Format("January"), colL, 374, 30, -.6, c, 1)
+		v.lineR(500, n.Format("2006"), colL+colW, 374, 20, -.16, c, dim)
+	}
 	names := []string{"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"}
 	// the outer columns' names touch the card's text edges
-	x0 := colL + inkWidth(500, names[0], 18, -.16)/2
-	dx := (colL + colW - inkWidth(500, names[6], 18, -.16)/2 - x0) / 6
+	x0 := colL + v.width(500, names[0], 18, -.16)/2
+	dx := (colL + colW - v.width(500, names[6], 18, -.16)/2 - x0) / 6
 	center := func(w int, s string, i int, base, size float64, k RGB, a float64) {
-		v.line(w, s, x0+dx*float64(i)-inkWidth(w, s, size, -.16)/2, base, size, -.16, k, a)
+		v.line(w, s, x0+dx*float64(i)-v.width(w, s, size, -.16)/2, base, size, -.16, k, a)
 	}
-	const head, last = 416.0, 738.0
+	const last = 738.0
 	for i, s := range names {
-		center(500, s, i, head, 18, c, dim)
+		if surface.solid && i == int(n.Weekday()) { // red like the date, to read as a pair; small red text is lost on glass
+			center(500, s, i, head, 18, dotRed, 1)
+		} else {
+			center(500, s, i, head, 18, c, faint)
+		}
 	}
 	first := time.Date(n.Year(), n.Month(), 1, 12, 0, 0, 0, n.Location())
 	off := int(first.Weekday())
@@ -298,11 +389,18 @@ func (v *View) drawCalendar() {
 	d := math.Min(50, pitch-6)
 	for i := 1; i <= days; i++ {
 		k := off + i - 1
-		base := head + pitch*float64(k/7+1)
-		if i == n.Day() {
-			x, y := x0+dx*float64(k%7), base-23*.727/2
+		base := math.Round((head+pitch*float64(k/7+1)+v.dy)*v.S)/v.S - v.dy // whole pixels keep the rows equally sharp
+		if i == n.Day() && v.Dots {
+			center(700, itoa(i), k%7, base, 23, dotRed, 1)
+		} else if i == n.Day() {
+			// the circle sits on whole pixels so that its edge is equally sharp all round, and the digits
+			// are centred on the circle, not on their column
+			const half = 23 * .3535
+			x, y := x0+dx*float64(k%7), base-half
+			x, y = math.Round((x+v.dx)*v.S)/v.S-v.dx, math.Round((y+v.dy)*v.S)/v.S-v.dy
+			d := 2 * math.Round(d*v.S/2) / v.S
 			v.box(x-d/2, y-d/2, d, d, d/2, c, 1, nil)
-			center(700, itoa(i), k%7, base, 23, rev, 1)
+			v.line(700, itoa(i), x-v.width(700, itoa(i), 23, -.16)/2, y+half, 23, -.16, rev, 1)
 		} else {
 			center(500, itoa(i), k%7, base, 23, c, 1)
 		}
@@ -317,6 +415,10 @@ func num(x float64, f string) string {
 }
 
 func (v *View) bar(x, y, w, h, pct, a float64) {
+	if v.Dots {
+		v.dotBar(x, y, w, h, pct, a)
+		return
+	}
 	c, _, _, track := v.ink()
 	v.box(x, y, w, h, h/2, c, track, nil)
 	if pct > 0 {
@@ -328,36 +430,44 @@ func (v *View) bar(x, y, w, h, pct, a float64) {
 func (v *View) big(x, base, pct, a float64) {
 	c, _, _, _ := v.ink()
 	base += beat + 42
-	e := v.line(600, num(math.Round(pct), "%.0f"), x, base, 58, -2.32, c, a)
+	var e float64
+	if v.Dots && pct >= 0 {
+		e = v.dots(num(math.Round(pct), "%.0f"), x, base, 7, 3, c, a) + 3
+	} else {
+		e = v.line(600, num(math.Round(pct), "%.0f"), x, base, 58, -2.32, c, a)
+	}
 	if pct >= 0 {
 		v.line(550, "%", e+7, base, 30, 0, c, a)
 	}
+	v.load = v.card != cDrive
 	v.bar(x, base+beat, colW, 14, pct, a)
+	v.load = false
 }
 
 func (v *View) head(title, model string, x, base, temp, hot, watt, a float64) {
-	c, _, dim, _ := v.ink()
+	c, _, _, _ := v.ink()
 	w := v.lineR(550, num(watt, "%.0fW"), x+colW, base, 22, -.16, c, a) - 18
 	ts := num(temp, "%.0f°C")
 	if temp >= hot {
-		tw := inkWidth(700, ts, 22, -.16)
+		tw := v.width(700, ts, 22, -.16)
 		v.box(w-tw-28, base-24, tw+28, 32, 16, RGB{255, 90, 60}, a, nil)
 		v.lineR(700, ts, w-14, base, 22, -.16, RGB{26, 5, 0}, a)
 		w -= tw + 28
 	} else {
 		w = v.lineR(550, ts, w, base, 22, -.16, c, a)
 	}
-	e := v.line(650, title, x, base, 22, -.16, c, a) + 14
-	for model != "" && e+inkWidth(450, model, 19, -.16) > w-12 {
+	// the model says which box this is; the title stands in while it isn't known
+	if model == "" {
+		model = title
+	}
+	for x+v.width(650, model, 22, -.16) > w-12 {
 		r := []rune(strings.TrimSuffix(model, "…"))
 		if len(r) < 2 {
 			return
 		}
 		model = strings.TrimSpace(string(r[:len(r)-1])) + "…"
 	}
-	if model != "" {
-		v.line(450, model, e, base, 19, -.16, c, dim*a)
-	}
+	v.line(650, model, x, base, 22, -.16, c, a)
 }
 
 func size(used, total uint64) (string, float64) {
@@ -383,7 +493,9 @@ func (v *View) drawGPU(a float64) {
 		t, p = fmt.Sprintf("%.1f / %.0fGB", s.VRAMUsed, s.VRAMTotal), s.VRAMUsed/s.VRAMTotal*100
 	}
 	v.lineR(550, t, edgeR, 710, 20, -.16, c, a)
+	v.load = true
 	v.bar(colR, 724, colW, 14, p, a)
+	v.load = false
 }
 
 func (v *View) drawRAM(a float64) {

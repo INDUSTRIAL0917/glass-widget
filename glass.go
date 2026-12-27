@@ -7,12 +7,20 @@ import (
 )
 
 const (
-	cardR   = 44.0
 	lens    = 78.0 // how far the rim bends the wallpaper
 	lensW   = 25.0
 	fadeW   = 46.0
 	shadowR = 64.0
 )
+
+// finish is how the cards are made.
+type finish struct {
+	rim, lens float64 // how much of the edge's light and of its bending of the wallpaper is left
+	lift      float64 // a little light in the glass, for a card without an edge to stand out on black
+	solid     bool    // plain black
+}
+
+var surface = finish{rim: 1, lens: 1}
 
 type Rect struct{ X, Y, W, H float64 }
 
@@ -137,7 +145,7 @@ func (g *Glass) Relight(cards []Rect, sc float64) {
 			}
 		}
 	}
-	g.Light = n > 0 && sum/n > 172
+	g.Light = n > 0 && sum/n > 172 && !surface.solid
 }
 
 func (g *Glass) sample(p []byte, x, y float64, o *[3]float64) {
@@ -153,21 +161,6 @@ func (g *Glass) sample(p []byte, x, y float64, o *[3]float64) {
 		b := float64(r[c])*(1-fx) + float64(r[c+4])*fx
 		o[c] = a*(1-fy) + b*fy
 	}
-}
-
-func sdRound(px, py, w, h, r float64) (d, nx, ny float64) {
-	qx, qy := math.Abs(px)-(w/2-r), math.Abs(py)-(h/2-r)
-	ax, ay := math.Max(qx, 0), math.Max(qy, 0)
-	l := math.Sqrt(ax*ax + ay*ay)
-	d = l + math.Min(math.Max(qx, qy), 0) - r
-	if l > 1e-3 {
-		nx, ny = ax/l, ay/l
-	} else if qx > qy {
-		nx = 1
-	} else {
-		ny = 1
-	}
-	return d, math.Copysign(nx, px), math.Copysign(ny, py)
 }
 
 func smooth(u float64) float64 { u = math.Max(0, math.Min(1, u)); return u * u * (3 - 2*u) }
@@ -207,11 +200,11 @@ func (g *Glass) compose(dst *Buf, cards []Rect, sc float64, y0, y1 int, over boo
 				cx, cy := c.X+c.W/2, c.Y+c.H/2
 				for x := xa; x < xb; x++ {
 					px := (float64(x)+.5)/sc - cx
-					d1, _, _ := sdRound(px, dy-14-cy, c.W, c.H, cardR)
+					d1, _, _ := sdCard(px, dy-14-cy, c.W, c.H)
 					if d1 > 50 {
 						continue
 					}
-					d2, _, _ := sdRound(px, dy-2-cy, c.W, c.H, cardR)
+					d2, _, _ := sdCard(px, dy-2-cy, c.W, c.H)
 					al := 1 - (1-sh1*.5*math.Erfc(d1/25.5))*(1-sh2*.5*math.Erfc(d2/4.3))
 					if over {
 						blend(dst, (y*dst.W+x)*4, shc, int(al*255+.5))
@@ -228,7 +221,7 @@ func (g *Glass) compose(dst *Buf, cards []Rect, sc float64, y0, y1 int, over boo
 				xa, xb := max(int((c.X-1)*sc), 0), min(int((c.X+c.W+1)*sc)+1, dst.W)
 				cx, cy := c.X+c.W/2, c.Y+c.H/2
 				for x := xa; x < xb; x++ {
-					sd, nx, ny := sdRound((float64(x)+.5)/sc-cx, dy-cy, c.W, c.H, cardR)
+					sd, nx, ny := sdCard((float64(x)+.5)/sc-cx, dy-cy, c.W, c.H)
 					d := -sd
 					cov := math.Max(0, math.Min(1, d*sc+.5))
 					if cov == 0 {
@@ -238,7 +231,7 @@ func (g *Glass) compose(dst *Buf, cards []Rect, sc float64, y0, y1 int, over boo
 					sx, sy := float64(x), float64(y)
 					if d < lensW {
 						t := math.Max(0, math.Min(1, 1-d/lensW))
-						bend := (1 - math.Sqrt(math.Max(0, 1-t*t))) * lens * sc
+						bend := (1 - math.Sqrt(math.Max(0, 1-t*t))) * lens * surface.lens * sc
 						sx, sy = sx-nx*bend, sy-ny*bend
 					}
 					if u == 0 {
@@ -265,7 +258,10 @@ func (g *Glass) compose(dst *Buf, cards []Rect, sc float64, y0, y1 int, over boo
 					if g.Light {
 						tint, add = .40, 153
 					} else {
-						tint, add = .705+.13*math.Exp(-math.Max(d, 0)/15), 4
+						tint, add = .705+.13*math.Exp(-math.Max(d, 0)/15), 4+surface.lift
+					}
+					if surface.solid {
+						tint, add = 0, 0
 					}
 					for i := range s {
 						s[i] = math.Max(0, math.Min(255, (gr+(s[i]-gr)*1.25)*tint+add))
@@ -286,7 +282,7 @@ func (g *Glass) compose(dst *Buf, cards []Rect, sc float64, y0, y1 int, over boo
 						q := math.Min(1, 1-d/22)
 						w += q * q * q * lp * .16
 					}
-					w = math.Min(w, 1)
+					w = math.Min(w, 1) * surface.rim
 					p := row[x*4 : x*4+4 : x*4+4]
 					for i := 0; i < 3; i++ {
 						v := s[i]*(1-w) + 255*w

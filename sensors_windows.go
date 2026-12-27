@@ -358,9 +358,27 @@ func setAutostart(on bool) error {
 	return hidden("schtasks.exe", `/create /f /tn `+appName+` /xml "`+f+`"`)
 }
 
-// refreshInstalled brings the Program Files copy that starts at logon up to this version.
+// refreshInstalled brings the Program Files copy that starts at logon up to this version. If the
+// widget was set to start without administrator rights but has them now, it will start with them.
 func refreshInstalled() {
 	exe, err := os.Executable()
+	if elevated() {
+		if k, err := registry.OpenKey(registry.CURRENT_USER, `Software\Microsoft\Windows\CurrentVersion\Run`, registry.QUERY_VALUE); err == nil {
+			_, _, err = k.GetStringValue(appName)
+			k.Close()
+			if err == nil {
+				if setAutostart(true) != nil {
+					if k, err := registry.OpenKey(registry.CURRENT_USER, `Software\Microsoft\Windows\CurrentVersion\Run`, registry.SET_VALUE); err == nil {
+						if exe, err := os.Executable(); err == nil {
+							k.SetStringValue(appName, `"`+exe+`"`)
+						}
+						k.Close()
+					}
+				}
+				return
+			}
+		}
+	}
 	dst := filepath.Join(os.Getenv("ProgramFiles"), appName, appName+".exe")
 	if err != nil || !elevated() || strings.EqualFold(exe, dst) {
 		return

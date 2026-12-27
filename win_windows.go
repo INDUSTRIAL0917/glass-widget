@@ -1,6 +1,7 @@
 package main
 
 import (
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"unsafe"
@@ -66,6 +67,7 @@ var (
 	pDeleteObject       = gdi32.NewProc("DeleteObject")
 	pDeleteDC           = gdi32.NewProc("DeleteDC")
 
+	pUILanguage      = kernel32.NewProc("GetUserDefaultUILanguage")
 	pGlobalAlloc     = kernel32.NewProc("GlobalAlloc")
 	pGlobalLock      = kernel32.NewProc("GlobalLock")
 	pGlobalUnlock    = kernel32.NewProc("GlobalUnlock")
@@ -207,6 +209,7 @@ type Monitor struct {
 	Full, Work RECT
 	Primary    bool
 	Path       string // the screen's own identity, as the wallpaper service names it
+	Dev        string // \\.\DISPLAY1
 }
 
 var enumOut []Monitor
@@ -214,7 +217,7 @@ var enumCB = syscall.NewCallback(func(h, dc, r, l uintptr) uintptr {
 	var mi MONITORINFO
 	mi.Size = uint32(unsafe.Sizeof(mi))
 	if call(pGetMonitorInfo, h, ptr(&mi)) != 0 {
-		enumOut = append(enumOut, Monitor{h, mi.Monitor, mi.Work, mi.Flags&1 != 0, devicePath(&mi.Device[0])})
+		enumOut = append(enumOut, Monitor{h, mi.Monitor, mi.Work, mi.Flags&1 != 0, devicePath(&mi.Device[0]), windows.UTF16ToString(mi.Device[:])})
 	}
 	return 1
 })
@@ -235,7 +238,11 @@ func devicePath(dev *uint16) string {
 	return windows.UTF16ToString(d.ID[:])
 }
 
+var monMu sync.Mutex
+
 func monitors() []Monitor {
+	monMu.Lock()
+	defer monMu.Unlock()
 	enumOut = nil
 	call(pEnumDisplayMonitors, 0, 0, enumCB, 0)
 	return enumOut
